@@ -22,46 +22,52 @@ The platform is hosted on **AWS** inside a dedicated VPC (`interview-platform-vp
 
 ```mermaid
 flowchart TB
-    User["Users / Browser"] -->|"HTTPS (int-ai.duckdns.org)"| DuckDNS["DuckDNS"]
-    DuckDNS --> Internet["Internet"] --> IGW["AWS Internet Gateway"]
-    User -.->|"Dashboard Access :3000"| Grafana
+    User["Users / Browser"]
+    DuckDNS["DuckDNS (int-ai.duckdns.org)"]
+    Internet["Internet"]
+    IGW["AWS Internet Gateway"]
+    Git["Git Repository"]
+    DockerHub["Docker Hub Registry"]
 
-    Git["Git Repository"] -->|"SCM Checkout"| Jenkins
-    Jenkins["Jenkins CI/CD (Jenkins EC2)"] -->|"Docker Build (Frontend + Backend)"| DockerHub["Docker Hub Registry"]
-    DockerHub -->|"SSH-triggered: docker compose pull"| AppNginx
-
-    subgraph VPC["AWS VPC — interview-platform-vpc (10.0.0.0/16)"]
-        SG["Security Groups: app-sg · jenkins-sg · monitoring-sg"]
+    subgraph VPC["AWS VPC - interview-platform-vpc (10.0.0.0/16)"]
+        SG["Security Groups: app-sg, jenkins-sg, monitoring-sg"]
 
         subgraph Subnet["Public Subnet (10.0.1.0/24 - intended)"]
             subgraph AppEC2["Application EC2"]
-                AppNginx["Nginx (HTTP → HTTPS, TLS)"]
+                AppNginx["Nginx (HTTP -> HTTPS, TLS)"]
                 React["React Frontend (Static SPA)"]
                 Backend["Node.js / Express (REST API + WebSockets :8080)"]
                 Postgres["PostgreSQL 16 (Docker Container)"]
                 AppNodeExp["Node Exporter :9100"]
 
-                AppNginx -->|"/"| React
+                AppNginx -->|"Static /"| React
                 AppNginx -->|"/api/, /ws, /health"| Backend
                 Backend --> Postgres
             end
 
             subgraph JenkinsEC2["Jenkins EC2"]
-                Jenkins
+                Jenkins["Jenkins CI/CD"]
                 JenkinsNodeExp["Node Exporter :9100"]
             end
 
             subgraph MonitoringEC2["Monitoring EC2"]
-                Grafana["Grafana :3000"] --> Prometheus["Prometheus"]
+                Grafana["Grafana :3000"]
+                Prometheus["Prometheus"]
+                Grafana --> Prometheus
             end
-
-            Prometheus -->|"Scrape host metrics"| AppNodeExp
-            Prometheus -->|"Scrape /metrics"| Backend
-            Prometheus -->|"Scrape host metrics"| JenkinsNodeExp
         end
     end
 
-    IGW --> AppNginx
+    User -->|"HTTPS"| DuckDNS --> Internet --> IGW --> AppNginx
+    User -.->|"Dashboard :3000"| Grafana
+
+    Git -->|"SCM Checkout"| Jenkins
+    Jenkins -->|"Docker Build and Push"| DockerHub
+    DockerHub -->|"SSH: docker compose pull"| AppNginx
+
+    Prometheus -->|"Scrape host metrics"| AppNodeExp
+    Prometheus -->|"Scrape /metrics"| Backend
+    Prometheus -->|"Scrape host metrics"| JenkinsNodeExp
 ```
 
 ### Infrastructure Breakdown
