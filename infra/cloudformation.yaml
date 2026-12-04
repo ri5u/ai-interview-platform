@@ -1,0 +1,248 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AI Mock Interview Platform - Multi-Node VPC Infrastructure
+  (App Server, Jenkins CI/CD Server, and Prometheus/Grafana Monitoring Server)
+
+Parameters:
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing EC2 KeyPair (.pem) name for SSH access
+
+  AllowedSSHLocation:
+    Type: String
+    AllowedPattern: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})
+    ConstraintDescription: Must be a valid IPv4 CIDR range (e.g., 203.0.113.25/32)
+    Description: Your IPv4 CIDR block permitted to SSH (port 22) into the EC2 nodes
+
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+    Description: EC2 instance size for the App, Jenkins, and Monitoring servers
+
+Mappings:
+  RegionMap:
+    ap-south-1:
+      AMI: ami-0cd977c8141478382
+
+Resources:
+  # 1. Isolated Virtual Private Cloud (10.0.0.0/16)
+  InterviewVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: interview-vpc
+
+  # 2. Internet Gateway for external ingress/egress
+  InterviewIGW:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: interview-igw
+
+  # 3. Attach the Internet Gateway to the VPC
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref InterviewVPC
+      InternetGatewayId: !Ref InterviewIGW
+
+  # 4. Public Subnet inside the VPC
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InterviewVPC
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: interview-public-subnet
+
+  # 5. Route Table + Default Internet Route (0.0.0.0/0 -> IGW)
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InterviewVPC
+      Tags:
+        - Key: Name
+          Value: interview-public-rt
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InterviewIGW
+
+  # 6. Bind the Route Table to the Public Subnet
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # 7. Security Group for the Monitoring Server (Prometheus & Grafana)
+  MonitoringSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: monitoring-sg
+      GroupDescription: Allow Grafana UI (3000) and SSH (22) from admin IP
+      VpcId: !Ref InterviewVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AllowedSSHLocation
+          Description: SSH access from administrator IP
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          CidrIp: !Ref AllowedSSHLocation
+          Description: Grafana dashboard UI access
+      Tags:
+        - Key: Name
+          Value: monitoring-sg
+
+  # 8. Security Group for the Application Server (Nginx, Backend, Node Exporter)
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: app-sg
+      GroupDescription: Allow public HTTP/HTTPS, SSH, and private Prometheus scrapes
+      VpcId: !Ref InterviewVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Public HTTP (redirects to HTTPS)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Public HTTPS and WSS traffic
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AllowedSSHLocation
+          Description: SSH access from administrator IP
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref MonitoringSecurityGroup
+          Description: Allow Prometheus to scrape backend /metrics privately
+        - IpProtocol: tcp
+          FromPort: 9100
+          ToPort: 9100
+          SourceSecurityGroupId: !Ref MonitoringSecurityGroup
+          Description: Allow Prometheus to scrape Node Exporter host metrics privately
+      Tags:
+        - Key: Name
+          Value: app-sg
+
+  # 9. Security Group for the Jenkins CI/CD Server
+  JenkinsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: jenkins-sg
+      GroupDescription: Allow Jenkins UI (8080), SSH (22), and private Node Exporter scrapes
+      VpcId: !Ref InterviewVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AllowedSSHLocation
+          Description: SSH access from administrator IP
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref AllowedSSHLocation
+          Description: Jenkins Web UI access
+        - IpProtocol: tcp
+          FromPort: 9100
+          ToPort: 9100
+          SourceSecurityGroupId: !Ref MonitoringSecurityGroup
+          Description: Allow Prometheus to scrape Jenkins host metrics privately
+      Tags:
+        - Key: Name
+          Value: jenkins-sg
+
+  # 10. Application Server (Nginx Reverse Proxy, Node Relay, PostgreSQL, Node Exporter)
+  AppServer:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref AppSecurityGroup
+      Tags:
+        - Key: Name
+          Value: interview-app
+
+  # 11. Static Elastic IP bound to the Application Server for DuckDNS & Let's Encrypt SSL
+  AppElasticIP:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref AppServer
+      Tags:
+        - Key: Name
+          Value: interview-app-eip
+
+  # 12. Jenkins CI/CD Automation Server
+  JenkinsServer:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref JenkinsSecurityGroup
+      Tags:
+        - Key: Name
+          Value: interview-jenkins
+
+  # 13. Prometheus & Grafana Observability Server
+  MonitoringServer:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref MonitoringSecurityGroup
+      Tags:
+        - Key: Name
+          Value: interview-monitoring
+
+Outputs:
+  AppPublicIP:
+    Description: Static Elastic IP for the Application Server (point DuckDNS here)
+    Value: !Ref AppElasticIP
+
+  AppPrivateIP:
+    Description: Private VPC IP for Jenkins SSH deployments and Prometheus scraping
+    Value: !GetAtt AppServer.PrivateIp
+
+  JenkinsURL:
+    Description: Jenkins CI/CD Web Console URL
+    Value: !Sub 'http://${JenkinsServer.PublicIp}:8080'
+
+  GrafanaURL:
+    Description: Grafana Observability Dashboard URL
+    Value: !Sub 'http://${MonitoringServer.PublicIp}:3000'
